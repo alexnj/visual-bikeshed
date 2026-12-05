@@ -9,6 +9,15 @@ on:
   pull_request:
     branches: [ "main" ]
 
+# Only what the tests need: reading the code.
+permissions:
+  contents: read
+
+# A newer push to a PR cancels its older run; runs on main always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     strategy:
