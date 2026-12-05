@@ -6,8 +6,15 @@ on:
   pull_request:
     branches: [ "main" ]
 
+# Each job asks for what it needs: building reads the code, and only the
+# release, on main, writes.
 permissions:
-  contents: write
+  contents: read
+
+# A newer push to a PR cancels its older run; a release on main always finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-package:
@@ -23,7 +30,7 @@ jobs:
         cache: 'npm'
 
     - name: Install dependencies
-      run: npm install
+      run: npm ci
 
     - name: Run tests
       run: xvfb-run --auto-servernum npm test
@@ -42,6 +49,8 @@ jobs:
 
   publish-release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     needs: build-and-package
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
 
