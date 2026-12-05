@@ -9,7 +9,7 @@
     "watch": "tsc -b -w"
   },
   "devDependencies": {
-    "typescript": "^4.0.0",
+    "typescript": "^7.0.2",
     "vscode-languageserver": "^7.0.0"
   },
   "dependencies": {
