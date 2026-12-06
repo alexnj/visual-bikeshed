@@ -9,20 +9,23 @@ This plugin is currently in Beta and under active development. There may be bugs
 ## Features
 
 - Bikeshed side-by-side preview within Visual Studio Code. Bring up Visual Studio Code [Command Palette](https://code.visualstudio.com/docs/getstarted/userinterface#_command-palette) (⇧⌘P on Macs) and select `Open Bikeshed Preview` while editing a Bikeshed file.
-- Compilation support via [local Bikeshed install](https://speced.github.io/bikeshed/#installing) or through the [W3C Spec Generator](https://www.w3.org/publications/spec-generator/).
+- Compilation on your machine with a [local Bikeshed install](https://speced.github.io/bikeshed/#installing), found without a setting, or else through the [W3C Spec Generator](https://www.w3.org/publications/spec-generator/).
 - IntelliSense / autocompletion support for W3C webref definitions and definitions within the document.
 
 ## Requirements
 
-- Local Bikeshed installation if you want faster and local compilation (preferred method). Follow [ Bikeshed installation steps](https://speced.github.io/bikeshed/#installing).
+- Local Bikeshed installation if you want faster and local compilation (preferred method): `pipx install bikeshed` (or `uv tool install bikeshed`), which needs Python 3.12 or later. See [Bikeshed installation steps](https://speced.github.io/bikeshed/#installing).
+  - The extension finds Bikeshed on your `PATH`, or where pipx and uv install it (`~/.local/bin`), and then compiles each spec on your machine, with no network. A spec's includes and local images are found from its own folder.
+  - A new install has to download Bikeshed's data once: the extension offers to, or run `Update Bikeshed's Data` from the Command Palette (or `bikeshed update` in a terminal). Run it again now and then, to refresh the data.
+  - Without Bikeshed, the preview compiles through the W3C Spec Generator.
 
 ## Extension Settings
 
 This extension contributes the following settings:
 
 - `visualBikeshed.autoUpdate`: Automatically update the preview when the document changes.
-- `visualBikeshed.compilerOption`: Selects a compilation method (URL or Bikeshed binary path).
-- `visualBikeshed.commandPath`: Path to the Bikeshed binary, for local compilation.
+- `visualBikeshed.compilerOption`: How the preview compiles a spec: `Auto` (the default) uses a local Bikeshed when it finds one, and the processor URL otherwise; `URL` always uses the processor URL; `Shell` always uses the local Bikeshed.
+- `visualBikeshed.commandPath`: The Bikeshed command, for local compilation. Left as `bikeshed`, it's looked for on the `PATH`, then in `~/.local/bin`.
 - `visualBikeshed.processorUrl`: URL of the Bikeshed processor (defaults to `https://www.w3.org/publications/spec-generator/`).
 
 ## Known Issues
