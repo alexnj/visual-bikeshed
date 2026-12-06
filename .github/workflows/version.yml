@@ -2,12 +2,14 @@ name: Version
 
 # Every merge to main is a release, so each PR has to carry a version above
 # the last one released. A PR that hasn't set its own gets it when a
-# maintainer approves it: the bump job adds one commit to the PR, "release:
-# v<next>", with the version's changelog, and the squash merge holds the
-# change and the bump together.
+# maintainer approves it, or puts the release label on it, for a PR they
+# opened themselves and so can't approve: the bump job adds one commit to the
+# PR, "release: v<next>", with the version's changelog, and the squash merge
+# holds the change and the bump together. Only a maintainer can label a PR.
 on:
   pull_request:
     branches: [ "main" ]
+    types: [ opened, synchronize, reopened, labeled ]
   pull_request_review:
     types: [ submitted ]
   # A push made with the workflow's own token starts no workflow, so the bump
@@ -49,7 +51,7 @@ jobs:
           version=$(node -p "require('./package.json').version")
           released=$(.github/scripts/version.sh released origin/main)
           if ! .github/scripts/version.sh above "$version" "$released"; then
-            echo "::error::package.json's version, $version, isn't above the last one released, $released (main's, or its last tag's). It's bumped when the PR is approved."
+            echo "::error::package.json's version, $version, isn't above the last one released, $released (main's, or its last tag's). It's bumped when the PR is approved, or labelled release."
             exit 1
           fi
           echo "$version is above $released."
@@ -59,7 +61,8 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.login != 'dependabot[bot]' &&
       ((github.event_name == 'pull_request_review' && github.event.review.state == 'approved') ||
-       (github.event_name == 'pull_request' && github.event.action == 'synchronize'))
+       (github.event_name == 'pull_request' && github.event.action == 'synchronize') ||
+       (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == 'release'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -72,14 +75,15 @@ jobs:
       BRANCH: ${{ github.event.pull_request.head.ref }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      # A PR updated after its approval, such as with main merged into it, may
-      # need a version above one released since.
-      - name: The PR is approved
+      # A PR updated after its approval or its label, such as with main merged
+      # into it, may need a version above one released since.
+      - name: The PR may be bumped
         id: approved
         env:
           PR: ${{ github.event.pull_request.number }}
+          RELEASE: ${{ contains(github.event.pull_request.labels.*.name, 'release') }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = pull_request_review ]; then
+          if [ "$GITHUB_EVENT_NAME" = pull_request_review ] || [ "$RELEASE" = true ]; then
             echo "approved=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
