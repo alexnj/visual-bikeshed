@@ -47,35 +47,101 @@ jobs:
         name: extension-artifact
         path: visual-bikeshed.vsix
 
+  # One release for each merge, tagged v<version>, with its changelog and
+  # the .vsix. A merge that didn't raise the version, such as Dependabot's or
+  # a fork's, gets the patch bumped here first.
   publish-release:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      copilot-requests: write
     needs: build-and-package
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
     - uses: actions/checkout@v4
-
-    - name: Download artifact
-      uses: actions/download-artifact@v4
       with:
-        name: extension-artifact
+        fetch-depth: 0
 
-    - name: Get version
-      id: get_version
+    - name: Use Node.js 20.x
+      uses: actions/setup-node@v4
+      with:
+        node-version: 20
+        cache: 'npm'
+
+    - name: Find the version
+      id: version
       run: |
-        VERSION=$(node -p "require('./package.json').version")
-        echo "VERSION=$VERSION" >> $GITHUB_ENV
+        # A re-run, or a push that came after a newer release.
+        tag=$(git tag --contains "$GITHUB_SHA" -l 'v[0-9]*' | head -n 1)
+        if [ -n "$tag" ]; then
+          echo "::notice::$tag has this commit already: nothing to release."
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        version=$(node -p "require('./package.json').version")
+        base=$(.github/scripts/version.sh last-tag)
+        if [ -n "$base" ] && ! .github/scripts/version.sh above "$version" "${base#v}"; then
+          version=$(.github/scripts/version.sh next "$(.github/scripts/version.sh released HEAD)")
+          npm version "$version" --no-git-tag-version
+        fi
+        echo "base=${base:-$(git rev-list --max-parents=0 HEAD | tail -n 1)}" >> "$GITHUB_OUTPUT"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        .github/scripts/changelog.sh has "$version" || echo "changelog=missing" >> "$GITHUB_OUTPUT"
 
-    - name: Create or Update Release
-      uses: ncipollo/release-action@v1
+    - name: Write the changelog
+      id: changelog
+      if: steps.version.outputs.changelog == 'missing'
+      uses: ./.github/actions/changelog
       with:
-        allowUpdates: true
-        artifacts: "visual-bikeshed.vsix"
-        token: ${{ secrets.GITHUB_TOKEN }}
-        tag: v${{ env.VERSION }}
-        name: Release v${{ env.VERSION }}
-        body: "Automated release from CI"
-        draft: false
-        prerelease: false
+        base: ${{ steps.version.outputs.base }}
+        head: HEAD
+        version: ${{ steps.version.outputs.version }}
+
+    - name: Commit the bump to main
+      id: commit
+      if: steps.version.outputs.skip != 'true'
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+        CHANGELOG: ${{ steps.changelog.outputs.file }}
+      run: |
+        [ -z "$CHANGELOG" ] || .github/scripts/changelog.sh add "$VERSION" "$CHANGELOG"
+        target=$GITHUB_SHA
+        if ! git diff --quiet; then
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qam "release: v$VERSION"
+          # main's branch rule may not let the workflow push. The release still
+          # goes out, tagged on the merge, with the bump in its .vsix alone.
+          if git push origin "HEAD:main"; then
+            target=$(git rev-parse HEAD)
+          else
+            echo "::warning::Couldn't push the bump to main: v$VERSION is tagged on the merge, and main's package.json stays behind it."
+          fi
+        fi
+        echo "target=$target" >> "$GITHUB_OUTPUT"
+
+    - name: Package extension
+      if: steps.version.outputs.skip != 'true'
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        npm ci
+        npx @vscode/vsce package -o "visual-bikeshed-$VERSION.vsix"
+
+    - name: Release
+      if: steps.version.outputs.skip != 'true'
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+        TARGET: ${{ steps.commit.outputs.target }}
+      run: |
+        .github/scripts/changelog.sh get "$VERSION" > "$RUNNER_TEMP/notes.md"
+        if [ -s "$RUNNER_TEMP/notes.md" ]; then
+          notes=(--notes-file "$RUNNER_TEMP/notes.md")
+        else
+          notes=(--generate-notes)
+        fi
+        gh release create "v$VERSION" "visual-bikeshed-$VERSION.vsix" \
+          --target "$TARGET" --title "v$VERSION" "${notes[@]}"

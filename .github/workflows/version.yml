@@ -1,0 +1,138 @@
+name: Version
+
+# Every merge to main is a release, so each PR has to carry a version above
+# the last one released. A PR that hasn't set its own gets it when a
+# maintainer approves it: the bump job adds one commit to the PR, "release:
+# v<next>", with the version's changelog, and the squash merge holds the
+# change and the bump together.
+on:
+  pull_request:
+    branches: [ "main" ]
+  pull_request_review:
+    types: [ submitted ]
+  # A push made with the workflow's own token starts no workflow, so the bump
+  # job starts the check on its commit this way.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Required for merging, in main's branch rule.
+  version:
+    if: github.event_name != 'pull_request_review'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: version-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+
+      - name: The version is above the last release's
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          # Their workflows get a token that can't push the bump, so the release
+          # on main bumps the patch after they merge.
+          if [ "$AUTHOR" = "dependabot[bot]" ]; then
+            echo "::notice::Dependabot's PR: its version is bumped by the release, once it's merged."
+            exit 0
+          fi
+          if [ -n "$HEAD_REPO" ] && [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "::notice::A PR from a fork: its version is bumped by the release, once it's merged."
+            exit 0
+          fi
+          version=$(node -p "require('./package.json').version")
+          released=$(.github/scripts/version.sh released origin/main)
+          if ! .github/scripts/version.sh above "$version" "$released"; then
+            echo "::error::package.json's version, $version, isn't above the last one released, $released (main's, or its last tag's). It's bumped when the PR is approved."
+            exit 1
+          fi
+          echo "$version is above $released."
+
+  bump:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      ((github.event_name == 'pull_request_review' && github.event.review.state == 'approved') ||
+       (github.event_name == 'pull_request' && github.event.action == 'synchronize'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+      pull-requests: read
+      copilot-requests: write
+    concurrency:
+      group: version-bump-${{ github.event.pull_request.number }}
+    env:
+      BRANCH: ${{ github.event.pull_request.head.ref }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      # A PR updated after its approval, such as with main merged into it, may
+      # need a version above one released since.
+      - name: The PR is approved
+        id: approved
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request_review ]; then
+            echo "approved=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          approved=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" \
+            | jq -s '[add[] | select(.state != "COMMENTED")] | group_by(.user.login) | map(last.state) | any(. == "APPROVED")')
+          echo "approved=$approved" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.approved.outputs.approved == 'true'
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          fetch-depth: 0
+
+      - name: Bump the version
+        id: version
+        if: steps.approved.outputs.approved == 'true'
+        run: |
+          version=$(node -p "require('./package.json').version")
+          released=$(.github/scripts/version.sh released origin/main)
+          if ! .github/scripts/version.sh above "$version" "$released"; then
+            version=$(.github/scripts/version.sh next "$released")
+            npm version "$version" --no-git-tag-version
+          fi
+          base=$(.github/scripts/version.sh last-tag)
+          echo "base=${base:-$(git rev-list --max-parents=0 HEAD | tail -n 1)}" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          .github/scripts/changelog.sh has "$version" || echo "changelog=missing" >> "$GITHUB_OUTPUT"
+
+      - name: Write the changelog
+        id: changelog
+        if: steps.version.outputs.changelog == 'missing'
+        uses: ./.github/actions/changelog
+        with:
+          base: ${{ steps.version.outputs.base }}
+          head: HEAD
+          version: ${{ steps.version.outputs.version }}
+
+      - name: Commit it to the PR
+        if: steps.approved.outputs.approved == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          CHANGELOG: ${{ steps.changelog.outputs.file }}
+        run: |
+          [ -z "$CHANGELOG" ] || .github/scripts/changelog.sh add "$VERSION" "$CHANGELOG"
+          if git diff --quiet; then
+            echo "v$VERSION is above the last release, with its changelog: nothing to add."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qam "release: v$VERSION"
+          git push origin "HEAD:$BRANCH"
+          # GitHub starts a workflow this way only once it's on main. Until then,
+          # the check runs on the PR's next push.
+          gh workflow run version.yml --ref "$BRANCH" \
+            || echo "::warning::Couldn't start the version check on the bump: run the Version workflow on $BRANCH from the Actions tab."

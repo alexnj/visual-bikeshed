@@ -1,0 +1,116 @@
+name: Changelog
+description: >
+  Writes a version's changelog from the commits since the last release. The
+  Chrome Labs changelog-generation skill's script lists them, and its SKILL.md
+  is the prompt that has Copilot summarise them, with the workflow's own
+  token: the job needs `copilot-requests: write`, and it's billed to the
+  repository owner's Copilot. If the model fails, the changelog lists the
+  commits' titles instead.
+
+inputs:
+  base:
+    description: The last release's tag, or the first commit when there's none.
+    required: true
+  head:
+    description: The newest commit the version holds.
+    required: true
+  version:
+    description: The version the changelog is for.
+    required: true
+
+outputs:
+  file:
+    description: The changelog, as Markdown, without its heading.
+    value: ${{ steps.pick.outputs.file }}
+  source:
+    description: "`model`, or `commits` when it lists the commits' titles."
+    value: ${{ steps.pick.outputs.source }}
+
+runs:
+  using: composite
+  steps:
+    - name: List the commits
+      id: list
+      shell: bash
+      env:
+        BASE: ${{ inputs.base }}
+        HEAD: ${{ inputs.head }}
+        VERSION: ${{ inputs.version }}
+        # The skill, at the commit its use here was written for.
+        SKILL: https://raw.githubusercontent.com/GoogleChromeLabs/changelog-generation-skill/35fc66a31e98402230bd720dadc9a250f21e5773
+      run: |
+        dir="$RUNNER_TEMP/changelog"
+        mkdir -p "$dir"
+        echo "dir=$dir" >> "$GITHUB_OUTPUT"
+        base=$(git rev-parse "$BASE^{commit}")
+        head=$(git rev-parse "$HEAD^{commit}")
+        skill=yes
+        curl -fsSL "$SKILL/SKILL.md" -o "$dir/SKILL.md" \
+          && curl -fsSL "$SKILL/scripts/changelog-gen.js" -o "$dir/changelog-gen.js" \
+          || { echo "::warning::Couldn't fetch the changelog skill: listing the commits' titles."; skill=; }
+        # The script reads GitHub's API with no token, which can hit its limit:
+        # git gives the same list, in the same form.
+        if [ -z "$skill" ] || ! node "$dir/changelog-gen.js" github "$GITHUB_REPOSITORY" "$base" "$head" > "$dir/raw.json"; then
+          git log --reverse --format='%H%x1f%an%x1f%aI%x1f%B%x1e' "$base..$head" | node -e '
+            const out = require("fs").readFileSync(0, "utf8").split("\x1e").map(r => r.replace(/^\n/, "")).filter(Boolean)
+              .map(r => { const [commit, author, time, message] = r.split("\x1f"); return { commit, message: message.trim(), author, time }; });
+            console.log(JSON.stringify(out, null, 2));' > "$dir/raw.json"
+        fi
+        # Not the version bumps, nor the merges of main into a branch; and no more
+        # than a prompt can carry.
+        jq '[.[] | select(.message | test("^(release: v|Merge branch )") | not) | .message |= .[:4000]] | .[-100:]' \
+          "$dir/raw.json" > "$dir/commits.json"
+        if [ -n "$skill" ]; then
+          { cat "$dir/SKILL.md"
+            printf '\n---\n\n'
+            printf 'Write the changelog of version %s of the GitHub repository %s, following the guidelines above for GitHub. ' "$VERSION" "$GITHUB_REPOSITORY"
+            printf 'Its commits since the last release are below, as JSON, as the script gives them. '
+            printf 'Leave out the version superscripts and the code block: answer with the Markdown alone, its sections headed with ###, and nothing else.\n\n'
+            cat "$dir/commits.json"
+          } > "$dir/prompt.txt"
+          echo "prompt=$dir/prompt.txt" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Install the Copilot CLI
+      id: cli
+      if: steps.list.outputs.prompt != ''
+      continue-on-error: true
+      shell: bash
+      run: npm install -g @github/copilot@1
+
+    - name: Summarise the commits
+      id: model
+      if: steps.cli.outcome == 'success'
+      continue-on-error: true
+      uses: actions/ai-inference@v3
+      with:
+        prompt-file: ${{ steps.list.outputs.prompt }}
+        # No model named, so Copilot picks one: Copilot Free has its automatic
+        # choice only, and the action's default, gpt-4.1, is no longer listed.
+        model: ''
+      env:
+        COPILOT_GITHUB_TOKEN: ${{ github.token }}
+
+    - name: Pick the changelog
+      id: pick
+      shell: bash
+      env:
+        DIR: ${{ steps.list.outputs.dir }}
+        RESPONSE: ${{ steps.model.outputs.response-file }}
+      run: |
+        out="$DIR/changelog.md"
+        # The skill asks for a code block around the answer: not wanted here.
+        if [ -n "$RESPONSE" ] && [ -f "$RESPONSE" ]; then
+          sed '/^```/d' "$RESPONSE" > "$out"
+        fi
+        if [ -s "$out" ] && grep -q '^- ' "$out"; then
+          echo "source=model" >> "$GITHUB_OUTPUT"
+        else
+          [ -z "$RESPONSE" ] || echo "::warning::The model gave no changelog: listing the commits' titles."
+          jq -r --arg url "https://github.com/$GITHUB_REPOSITORY/pull/" \
+            '.[] | "- " + (.message | split("\n")[0] | gsub("\\(#(?<n>[0-9]+)\\)"; "([#\(.n)](\($url)\(.n)))"))' \
+            "$DIR/commits.json" > "$out"
+          [ -s "$out" ] || echo "- Maintenance release." > "$out"
+          echo "source=commits" >> "$GITHUB_OUTPUT"
+        fi
+        echo "file=$out" >> "$GITHUB_OUTPUT"

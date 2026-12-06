@@ -31,9 +31,9 @@ This extension contributes the following settings:
 
 ## Release Notes
 
-### 0.0.1 - 0.0.2
+Each version's changes are in [CHANGELOG.md](CHANGELOG.md), and on its [release](https://github.com/alexnj/visual-bikeshed/releases), with its `.vsix`.
 
-Initial releases of Visual Bikeshed.
+Every merge to `main` is released as a new version. A pull request has to carry a version above the last one released: unless it sets its own, it gets the next patch, with its changelog, as a commit added when it's approved.
 
 ## For more information
 
