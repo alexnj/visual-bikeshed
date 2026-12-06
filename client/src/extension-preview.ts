@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { window, ProgressLocation, CancellationToken } from 'vscode';
 
 import { notify } from './notify';
+import { inlineStylesheets } from './inline-stylesheets';
 import type { VSCodeNotifyType } from './notify';
 import axios from 'axios';
 import { exec } from 'child_process';
@@ -68,6 +69,10 @@ async function updateWebview(
       } catch (error: any) {
         console.error('error occurred', error);
         notify(error, 'error');
+      }
+      if (htmlContent) {
+        progress.report({ message: `Fetching stylesheets` });
+        htmlContent = await inlineStylesheets(htmlContent, fetchStylesheet);
       }
       progress.report({ message: `Rendering output` });
       panel.webview.html = getWebviewContent(htmlContent);
@@ -161,6 +166,28 @@ function throttle<T extends (...args: any[]) => void>(
       }, wait - (now - lastCallTime));
     }
   } as T;
+}
+
+// The stylesheets a spec links, as fetched once this session: they change
+// rarely, and each save would otherwise fetch them all again.
+const stylesheets = new Map<string, Promise<string>>();
+
+function fetchStylesheet(url: string): Promise<string> {
+  let css = stylesheets.get(url);
+  if (!css) {
+    css = axios
+      .get<string>(url, { responseType: 'text', timeout: 10000 })
+      .then((response) => {
+        const type = String(response.headers['content-type'] ?? '');
+        if (!type.includes('css')) {
+          throw new Error(`${url} is ${type || 'of no type'}, not CSS`);
+        }
+        return response.data;
+      });
+    css.catch(() => stylesheets.delete(url));
+    stylesheets.set(url, css);
+  }
+  return css;
 }
 
 async function parseErrors(xml: string): Promise<BikeshedErrorOutput> {
