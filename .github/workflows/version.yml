@@ -26,7 +26,7 @@ jobs:
       group: version-${{ github.ref }}
       cancel-in-progress: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -87,7 +87,7 @@ jobs:
             | jq -s '[add[] | select(.state != "COMMENTED")] | group_by(.user.login) | map(last.state) | any(. == "APPROVED")')
           echo "approved=$approved" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: steps.approved.outputs.approved == 'true'
         with:
           ref: ${{ github.event.pull_request.head.ref }}
