@@ -28,6 +28,10 @@
       {
         "command": "extension.showBikeshedPreview",
         "title": "Open Bikeshed Preview"
+      },
+      {
+        "command": "extension.updateBikeshedData",
+        "title": "Update Bikeshed's Data"
       }
     ],
     "languages": [
@@ -67,16 +71,22 @@
         "visualBikeshed.compilerOption": {
           "type": "string",
           "enum": [
+            "Auto",
             "URL",
             "Shell"
           ],
-          "default": "URL",
-          "description": "Bikeshed compiler option: URL or Path."
+          "enumDescriptions": [
+            "Compile with Bikeshed on this machine when it's installed, and through the processor URL when not.",
+            "Always compile through the processor URL.",
+            "Always compile with Bikeshed on this machine."
+          ],
+          "default": "Auto",
+          "description": "How the preview compiles a spec."
         },
         "visualBikeshed.commandPath": {
           "type": "string",
           "default": "bikeshed",
-          "description": "Path to the Bikeshed command."
+          "markdownDescription": "The Bikeshed command, for compiling on this machine. Left as `bikeshed`, it's looked for on the `PATH`, then where pipx and uv install commands (`~/.local/bin`)."
         },
         "visualBikeshed.processorUrl": {
           "type": "string",
@@ -102,7 +112,6 @@
     "@types/mocha": "^10.0.7",
     "@types/node": "20.x",
     "@types/vscode": "^1.92.0",
-    "@types/xml2js": "^0.4.14",
     "@typescript-eslint/eslint-plugin": "^7.14.1",
     "@typescript-eslint/parser": "^7.11.0",
     "@vscode/test-cli": "^0.0.15",

@@ -4,27 +4,122 @@ import { window, ProgressLocation, CancellationToken } from 'vscode';
 import { notify } from './notify';
 import type { VSCodeNotifyType } from './notify';
 import axios from 'axios';
-import { exec } from 'child_process';
-import * as fs from 'fs';
-import * as path from 'path';
-import { parseStringPromise } from 'xml2js';
+import {
+  BikeshedFailed,
+  compileLocally,
+  dataState,
+  findBikeshed,
+  resolveImageSources,
+  updateData,
+} from './local-bikeshed';
+import type { BikeshedMessage } from './local-bikeshed';
 
 const PREVIEW_UPDATE_DEBOUNCE_TIME = 500;
 
-type SpecGeneratorError = {
-  lineNum: string | null;
-  messageType: 'fatal' | 'warning' | 'linkerror' | 'message' | 'failure';
-  text: string;
-};
+const INSTALL_HINT_SHOWN = 'installHintShown';
+const INSTALL_GUIDE = 'https://speced.github.io/bikeshed/#installing';
 
-type BikeshedErrorOutput = {
-  root: {
-    warning?: string[];
-    fatal?: string[];
-    linkerror?: string[];
-    message?: string[];
-  };
-};
+// Asked once a session, and not again once the author has answered.
+let dataUpdateOffered = false;
+
+type Compiler = { route: 'url' } | { route: 'local'; executable: string };
+
+/**
+ * How to compile, from `compilerOption`. `Auto` compiles on this machine
+ * when it finds a Bikeshed that's ready to, and through the processor URL
+ * when not.
+ */
+function chooseCompiler(
+  context: vscode.ExtensionContext,
+  config: vscode.WorkspaceConfiguration,
+  recompile: () => void
+): Compiler {
+  const compilerOption = config.get<string>('compilerOption', 'Auto');
+  if (compilerOption === 'URL') {
+    return { route: 'url' };
+  }
+  const commandPath = config.get<string>('commandPath', 'bikeshed');
+  const executable = findBikeshed(commandPath);
+  if (compilerOption === 'Shell') {
+    if (!executable) {
+      throw new Error(
+        `Bikeshed wasn't found as "${commandPath}". Install it with "pipx install bikeshed", or set visualBikeshed.commandPath to where it is.`
+      );
+    }
+    if (dataState(executable) === 'missing') {
+      offerDataUpdate(executable, recompile);
+    }
+    return { route: 'local', executable };
+  }
+  if (!executable) {
+    showInstallHintOnce(context);
+    return { route: 'url' };
+  }
+  if (dataState(executable) === 'missing') {
+    offerDataUpdate(executable, recompile);
+    return { route: 'url' };
+  }
+  return { route: 'local', executable };
+}
+
+function showInstallHintOnce(context: vscode.ExtensionContext) {
+  if (context.globalState.get<boolean>(INSTALL_HINT_SHOWN)) {
+    return;
+  }
+  context.globalState.update(INSTALL_HINT_SHOWN, true);
+  window
+    .showInformationMessage(
+      'The preview compiles through the W3C Spec Generator, since Bikeshed isn\'t installed on this machine. With Bikeshed installed ("pipx install bikeshed"), it compiles here instead: faster, and with no network.',
+      'How to install'
+    )
+    .then((choice) => {
+      if (choice) {
+        vscode.env.openExternal(vscode.Uri.parse(INSTALL_GUIDE));
+      }
+    });
+}
+
+function offerDataUpdate(executable: string, recompile: () => void) {
+  if (dataUpdateOffered) {
+    return;
+  }
+  dataUpdateOffered = true;
+  window
+    .showInformationMessage(
+      'Bikeshed is installed, but it hasn\'t downloaded its data yet, which it needs to compile. Download it now? It takes a few seconds, once.',
+      'Download',
+      'Not now'
+    )
+    .then(async (choice) => {
+      if (choice === 'Download' && (await runDataUpdate(executable))) {
+        recompile();
+      }
+    });
+}
+
+/** Runs `bikeshed update`, with its progress shown. True once it's done. */
+function runDataUpdate(executable: string): Thenable<boolean> {
+  return window.withProgress(
+    {
+      location: ProgressLocation.Notification,
+      title: "Downloading Bikeshed's data",
+      cancellable: true,
+    },
+    async (_progress, token) => {
+      const abort = new AbortController();
+      token.onCancellationRequested(() => abort.abort());
+      try {
+        await updateData(executable, abort.signal);
+        return true;
+      } catch (error: any) {
+        if (!token.isCancellationRequested) {
+          notify(`Bikeshed couldn't update its data: ${error.message}`, 'error');
+        }
+        return false;
+      }
+    }
+  );
+}
 
 async function updateWebview(
   context: vscode.ExtensionContext,
@@ -41,15 +136,16 @@ async function updateWebview(
       const config = vscode.workspace.getConfiguration('visualBikeshed');
       progress.report({ message: `Analyzing document` });
       const bsmd = document.getText();
-      const compilerOption = config.get<string>('compilerOption', 'URL');
-      const commandPath = config.get<string>('commandPath', 'bikeshed');
       const processorUrl = config.get<string>(
         'processorUrl',
         'https://www.w3.org/publications/spec-generator/'
       );
       let htmlContent = '';
       try {
-        if (compilerOption === 'URL') {
+        const compiler = chooseCompiler(context, config, () =>
+          updateWebview(context, document, panel)
+        );
+        if (compiler.route === 'url') {
           progress.report({ message: `with ${processorUrl}` });
           htmlContent = await getProcessedContent(
             token,
@@ -58,11 +154,11 @@ async function updateWebview(
             processorUrl
           );
         } else {
-          progress.report({ message: `with ${commandPath}` });
-          htmlContent = await getProcessedContentWithShell(
+          progress.report({ message: `with ${compiler.executable}` });
+          htmlContent = await getProcessedContentLocally(
             token,
-            bsmd,
-            commandPath
+            document,
+            compiler.executable
           );
         }
       } catch (error: any) {
@@ -70,9 +166,32 @@ async function updateWebview(
         notify(error, 'error');
       }
       progress.report({ message: `Rendering output` });
-      panel.webview.html = getWebviewContent(htmlContent);
+      panel.webview.html = getWebviewContent(
+        showLocalImages(htmlContent, document, panel.webview)
+      );
     }
   );
+}
+
+/** Points a spec's local images at its folder, which the webview may read. */
+function showLocalImages(
+  html: string,
+  document: vscode.TextDocument,
+  webview: vscode.Webview
+): string {
+  if (document.uri.scheme !== 'file') {
+    return html;
+  }
+  const folder = vscode.Uri.joinPath(document.uri, '..');
+  return resolveImageSources(html, (src) => {
+    let file: string;
+    try {
+      file = decodeURIComponent(src.split(/[?#]/)[0]);
+    } catch {
+      return undefined;
+    }
+    return webview.asWebviewUri(vscode.Uri.joinPath(folder, file)).toString();
+  });
 }
 
 export function activatePreview(context: vscode.ExtensionContext) {
@@ -105,6 +224,12 @@ export function activatePreview(context: vscode.ExtensionContext) {
         {
           enableScripts: true,
           enableFindWidget: true,
+          localResourceRoots: [
+            ...(document.uri.scheme === 'file'
+              ? [vscode.Uri.joinPath(document.uri, '..')]
+              : []),
+            ...(vscode.workspace.workspaceFolders ?? []).map((f) => f.uri),
+          ],
         }
       );
 
@@ -134,6 +259,23 @@ export function activatePreview(context: vscode.ExtensionContext) {
   );
 
   context.subscriptions.push(disposable);
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('extension.updateBikeshedData', () => {
+      const commandPath = vscode.workspace
+        .getConfiguration('visualBikeshed')
+        .get<string>('commandPath', 'bikeshed');
+      const executable = findBikeshed(commandPath);
+      if (!executable) {
+        notify(
+          `Bikeshed wasn't found as "${commandPath}". Install it with "pipx install bikeshed".`,
+          'error'
+        );
+        return;
+      }
+      runDataUpdate(executable);
+    })
+  );
 }
 
 function throttle<T extends (...args: any[]) => void>(
@@ -163,16 +305,7 @@ function throttle<T extends (...args: any[]) => void>(
   } as T;
 }
 
-async function parseErrors(xml: string): Promise<BikeshedErrorOutput> {
-  try {
-    const result = await parseStringPromise(xml);
-    return result;
-  } catch (error) {
-    return { root: { fatal: [xml] } };
-  }
-}
-
-function notifyUserOfJSONErrors(errors: SpecGeneratorError[]): void {
+function notifyUserOfJSONErrors(errors: BikeshedMessage[]): void {
   for (const err of errors) {
     let status: VSCodeNotifyType = 'info';
     if (err.messageType === 'fatal' || err.messageType === 'failure') {
@@ -182,45 +315,6 @@ function notifyUserOfJSONErrors(errors: SpecGeneratorError[]): void {
     }
     const msg = `${err.lineNum ? `[${err.lineNum}] ` : ''}${err.text}`;
     notify(msg, status);
-  }
-}
-
-function notifyUserOfErrors(errors: BikeshedErrorOutput): void {
-  const messages: [string, VSCodeNotifyType][] = [];
-  if (errors.root.fatal) {
-    messages.push(
-      ...errors.root.fatal.map((msg): [string, VSCodeNotifyType] => [
-        msg,
-        'error',
-      ])
-    );
-  }
-  if (errors.root.warning) {
-    messages.push(
-      ...errors.root.warning.map((msg): [string, VSCodeNotifyType] => [
-        msg,
-        'warning',
-      ])
-    );
-  }
-  if (errors.root.linkerror) {
-    messages.push(
-      ...errors.root.linkerror.map((msg): [string, VSCodeNotifyType] => [
-        msg,
-        'error',
-      ])
-    );
-  }
-  if (errors.root.message) {
-    messages.push(
-      ...errors.root.message.map((msg): [string, VSCodeNotifyType] => [
-        msg,
-        'info',
-      ])
-    );
-  }
-  for (const [message, status] of messages) {
-    notify(message, status);
   }
 }
 
@@ -268,7 +362,7 @@ async function getProcessedContent(
     return response.data;
   } catch (error) {
     if (axios.isAxiosError(error) && error.response?.status === 422) {
-      const apiErrors = error.response.data as SpecGeneratorError[];
+      const apiErrors = error.response.data as BikeshedMessage[];
       notifyUserOfJSONErrors(apiErrors);
       throw new Error('Compilation failed with errors.');
     }
@@ -276,48 +370,28 @@ async function getProcessedContent(
   }
 }
 
-async function getProcessedContentWithShell(
+async function getProcessedContentLocally(
   token: CancellationToken,
-  content: string,
-  commandPath: string
+  document: vscode.TextDocument,
+  executable: string
 ): Promise<string> {
-  const tempFilePath = path.join(__dirname, 'temp.bs');
-  const outputFilePath = path.join(__dirname, `output_${Date.now()}.html`);
-
-  // Write the content to a temporary file
-  fs.writeFileSync(tempFilePath, content);
-
-  return new Promise((resolve, reject) => {
-    const childProcess = exec(
-      `${commandPath} --print=markup spec ${tempFilePath} ${outputFilePath}`,
-      (error, stdout, stderr) => {
-        if (error) {
-          parseErrors(`<root>${stdout}</root>`).then((errors) => {
-            notifyUserOfErrors(errors);
-            reject(error.message);
-          });
-          return;
-        }
-
-        // Read the output HTML file
-        fs.readFile(outputFilePath, 'utf8', (err, data) => {
-          if (err) {
-            console.error('Error reading output file:', err);
-            reject(err.message);
-            return;
-          }
-
-          // Clean up temporary files
-          fs.unlinkSync(tempFilePath);
-          fs.unlinkSync(outputFilePath);
-
-          resolve(data);
-        });
-      }
+  const abort = new AbortController();
+  token.onCancellationRequested(() => abort.abort());
+  try {
+    return await compileLocally(
+      executable,
+      document.getText(),
+      document.uri.scheme === 'file' ? document.uri.fsPath : undefined,
+      !document.isDirty,
+      abort.signal
     );
-
-    token.onCancellationRequested((_) => childProcess.kill());
-  });
+  } catch (error) {
+    if (error instanceof BikeshedFailed) {
+      notifyUserOfJSONErrors(error.messages);
+      throw new Error('Compilation failed with errors.');
+    }
+    throw error;
+  }
 }
 
 /**
