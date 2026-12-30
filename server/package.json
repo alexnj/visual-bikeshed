@@ -10,7 +10,7 @@
   },
   "devDependencies": {
     "typescript": "^4.0.0",
-    "vscode-languageserver": "^7.0.0"
+    "vscode-languageserver": "^11.0.2"
   },
   "dependencies": {
     "vscode-languageserver-textdocument": "^1.0.12"
